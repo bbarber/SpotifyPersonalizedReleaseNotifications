@@ -47,6 +47,7 @@ class LikedArtists {
     let offset = 0;
     let totalFetched = 0;
     let totalTracks = null;
+    let page;
 
     console.log('📥 Fetching saved tracks to extract artists...');
 
@@ -57,7 +58,7 @@ class LikedArtists {
           await this.delay(100);
         }
 
-        const page = await this.fetchTracksPage(offset, 50);
+        page = await this.fetchTracksPage(offset, 50);
         
         // Store total on first page
         if (totalTracks === null) {
