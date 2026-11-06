@@ -16,9 +16,9 @@ const isAlbumOrEP = (album) => {
   if (album.album_type === 'single') {
     // EP detection heuristics:
     // 1. 4+ tracks typically indicates an EP
-    // 2. Contains "EP" in the name
-    return album.total_tracks >= 4 || 
-           album.name.toLowerCase().includes('ep');
+    // 2. Has "EP" as a word in the name (not "Deep" or "Sleep")
+    return album.total_tracks >= 4 ||
+           /\bEP\b/i.test(album.name);
   }
   
   // Exclude compilations and other types

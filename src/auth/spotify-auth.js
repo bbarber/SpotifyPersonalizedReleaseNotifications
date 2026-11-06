@@ -2,6 +2,17 @@ const SpotifyWebApi = require('spotify-web-api-node');
 const express = require('express');
 const crypto = require('crypto');
 const { exec } = require('child_process');
+const tokenStore = require('./token-store');
+const { makeResilient } = require('../spotify/resilient-api');
+
+const SCOPES = [
+  'user-follow-read',       // Access to followed artists
+  'user-library-read',      // Access to saved tracks
+  'playlist-modify-private', // Create and modify private playlists
+  'playlist-modify-public', // Add to the user's public playlists
+  'playlist-read-private',  // Read user's private playlists
+  'playlist-read-collaborative' // List collaborative playlists the user can add to
+];
 
 class SpotifyAuth {
   constructor() {
@@ -20,6 +31,57 @@ class SpotifyAuth {
   }
 
   /**
+   * Get an API client with a valid access token, reusing the cached refresh
+   * token when possible and falling back to the browser login
+   * @param {Object} options
+   * @param {boolean} options.forceLogin - Ignore the cached token
+   * @param {Function} options.onRetry - Passed to the resilient API wrapper
+   * @returns {Promise<Object>} Same shape as authenticate(), plus fromCache
+   */
+  async getAuthorizedApi({ forceLogin = false, onRetry } = {}) {
+    const cached = forceLogin ? null : tokenStore.load();
+    const cacheUsable = cached
+      && cached.refreshToken
+      && cached.clientId === this.clientId
+      && SCOPES.every(scope => (cached.scopes || []).includes(scope));
+
+    let result = null;
+    if (cacheUsable) {
+      try {
+        this.spotifyApi.setRefreshToken(cached.refreshToken);
+        const data = await this.spotifyApi.refreshAccessToken();
+        const { access_token, refresh_token, expires_in } = data.body;
+        this.spotifyApi.setAccessToken(access_token);
+        if (refresh_token) {
+          this.spotifyApi.setRefreshToken(refresh_token);
+          this.saveToken(refresh_token);
+        }
+        console.log('🔑 Logged in with saved Spotify session');
+        result = {
+          accessToken: access_token,
+          refreshToken: refresh_token || cached.refreshToken,
+          expiresIn: expires_in,
+          expiresAt: Date.now() + expires_in * 1000,
+          fromCache: true
+        };
+      } catch (error) {
+        console.log(`⚠️  Saved Spotify session no longer works (${error.message || error.statusCode}), logging in again...`);
+        tokenStore.clear();
+      }
+    }
+
+    if (!result) {
+      result = { ...(await this.authenticate()), fromCache: false };
+    }
+
+    return { ...result, spotifyApi: makeResilient(this.spotifyApi, { onRetry }) };
+  }
+
+  saveToken(refreshToken) {
+    tokenStore.save({ refreshToken, scopes: SCOPES, clientId: this.clientId });
+  }
+
+  /**
    * Generate a random state string for CSRF protection
    */
   generateState() {
@@ -34,16 +96,9 @@ class SpotifyAuth {
       // Generate state for CSRF protection
       this.state = this.generateState();
 
-      // Required scopes
-      const scopes = [
-        'user-follow-read',       // Access to followed artists
-        'user-library-read',      // Access to saved tracks
-        'playlist-modify-private', // Create and modify private playlists
-        'playlist-read-private'   // Read user's private playlists
-      ];
-
       // Create authorization URL
-      const authUrl = this.spotifyApi.createAuthorizeURL(scopes, this.state);
+      const authUrl = this.spotifyApi.createAuthorizeURL(SCOPES, this.state);
+      const { hostname, port, pathname } = new URL(this.redirectUri);
 
       console.log('🔐 Starting Spotify authentication...');
       console.log('Opening browser for authorization...');
@@ -51,7 +106,7 @@ class SpotifyAuth {
       // Set up callback server
       const app = express();
       
-      app.get('/callback', async (req, res) => {
+      app.get(pathname, async (req, res) => {
         const { code, state: returnedState, error } = req.query;
 
         // Handle user denial
@@ -84,6 +139,7 @@ class SpotifyAuth {
           // Set the access token on the API object
           this.spotifyApi.setAccessToken(access_token);
           this.spotifyApi.setRefreshToken(refresh_token);
+          this.saveToken(refresh_token);
 
           // Calculate expiration time
           const expiresAt = Date.now() + (expires_in * 1000);
@@ -116,9 +172,10 @@ class SpotifyAuth {
         }
       });
 
-      // Start the server
-      this.server = app.listen(8888, () => {
-        console.log('📡 Callback server running on http://127.0.0.1:8888');
+      // Listen on the exact address the browser is redirected to, so another
+      // app holding the same port on a different interface fails loudly here
+      this.server = app.listen(Number(port) || 80, hostname, () => {
+        console.log(`📡 Callback server running on http://${hostname}:${port}`);
         console.log('📍 Redirect URI configured as:', this.redirectUri);
         
         // Open browser using system command
@@ -128,7 +185,7 @@ class SpotifyAuth {
       // Handle server errors
       this.server.on('error', (err) => {
         if (err.code === 'EADDRINUSE') {
-          reject(new Error('Port 8888 is already in use. Please close any applications using this port and try again.'));
+          reject(new Error(`Port ${port} is already in use. Please close any applications using this port and try again.`));
         } else {
           reject(err);
         }

@@ -59,3 +59,46 @@ npm install
 ```bash
 npm start
 ```
+
+The first run opens your browser for the Spotify login. The session is saved in `.cache/spotify-token.json` (git-ignored), so later runs skip the browser. Add `--login` to log in again.
+
+### Options
+
+| Flag | What it does |
+|---|---|
+| `--days N` | How many days back counts as new (default 30) |
+| `--include-singles` | Include singles, not just albums and EPs |
+| `--serve` | Open the cover-art page with playlist buttons (see below) instead of the terminal flow |
+| `--html` | Write a static cover-art page to `.cache/new-releases.html` and open it. Click covers to pick releases; the page shows the command that builds the playlist |
+| `--login` | Ignore the saved session and log in again |
+
+Pass flags after `--`, for example `npm start -- --days 30 --html`.
+
+### Cover-art page
+
+```bash
+npm start -- --serve
+```
+
+Scans, then opens http://127.0.0.1:8890 with every new release as a cover-art card. Click covers to pick releases, choose a playlist at the bottom (your "Queue" playlist is preselected if you have one), and click **Add**. Tracks already in that playlist are skipped. Choose **New playlist…** to create one instead. Press Ctrl-C in the terminal to stop the server. `--port N` changes the port and `--no-open` skips opening the browser.
+
+### Agent mode (JSON)
+
+For scripts and AI agents, two non-interactive commands print JSON on stdout and progress on stderr:
+
+```bash
+# New releases, plus the cover-art page
+npm start --silent -- --json --html > .cache/releases.json
+
+# Add albums to an existing playlist (by name or id), skipping tracks already in it
+npm start --silent -- --add-to-playlist "Queue" --albums 7HB1uIIDu5ws0RpzxUygfP,1pbMoqpMgCyjPefcJ9PKdq
+
+# New playlist from album ids
+npm start --silent -- --create-playlist --albums 7HB1uIIDu5ws0RpzxUygfP,1pbMoqpMgCyjPefcJ9PKdq --name "Friday mix"
+```
+
+On failure, each prints `{"error": "..."}` and exit with code 1.
+
+### With Claude Code
+
+The repo includes a `new-releases` skill (`.claude/skills/new-releases/`). In Claude Code, ask "what's new on my Spotify?". Claude opens the cover-art page in the app's browser pane, summarizes what's new, and can add the releases you pick to a playlist.

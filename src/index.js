@@ -3,18 +3,136 @@
 /**
  * Spotify Personalized Release Notifications
  * A command-line tool to check for new releases from followed artists
+ *
+ *   npm start                                   interactive mode
+ *   npm start -- --json [--days N] [--include-singles]
+ *                                               print new releases as JSON, no prompts
+ *   npm start -- --create-playlist --albums id1,id2 [--name "My mix"]
+ *                                               create a playlist, print the result as JSON
+ *   npm start -- --add-to-playlist "Queue" --albums id1,id2
+ *                                               add albums to an existing playlist, print the result as JSON
+ *   npm start -- --serve [--port N] [--no-open]
+ *                                               serve the cover-art page with buttons that add picks to playlists
+ *   --html                                      also write a cover-art page (.cache/new-releases.html)
+ *                                               and open it (interactive mode) or report its path (--json)
+ *   --login                                     ignore the saved session and log in again
  */
 
-require('dotenv').config();
+// Spotify's API often answers a dual-stack connection attempt too slowly for
+// Node's default 250ms per address family, which fails requests with ETIMEDOUT
+require('net').setDefaultAutoSelectFamilyAttemptTimeout(2000);
+
+require('dotenv').config({ quiet: true });
+const { parseArgs } = require('util');
 const SpotifyAuth = require('./auth/spotify-auth');
-const FollowedArtists = require('./spotify/followed-artists');
-const LikedArtists = require('./spotify/liked-artists');
-const SavedAlbumsArtists = require('./spotify/saved-albums-artists');
-const ArtistManager = require('./utils/artist-manager');
-const AlbumRetrieval = require('./spotify/album-retrieval');
 const PlaylistManager = require('./utils/playlist-manager');
 const ReleaseFilter = require('./utils/release-filter');
 const InteractiveSelector = require('./utils/interactive-selector');
+const { scanReleases } = require('./core/release-scanner');
+const { createPlaylistFromAlbums, addAlbumsToPlaylist } = require('./core/playlist-builder');
+const { startReportServer } = require('./server/report-server');
+const { writeHtmlReport } = require('./render/html-report');
+
+const { values: args } = parseArgs({
+  options: {
+    json: { type: 'boolean', default: false },
+    days: { type: 'string', default: '30' },
+    'include-singles': { type: 'boolean', default: false },
+    'create-playlist': { type: 'boolean', default: false },
+    albums: { type: 'string' },
+    name: { type: 'string' },
+    html: { type: 'boolean', default: false },
+    'add-to-playlist': { type: 'string' },
+    serve: { type: 'boolean', default: false },
+    port: { type: 'string', default: '8890' },
+    'no-open': { type: 'boolean', default: false },
+    login: { type: 'boolean', default: false }
+  }
+});
+
+const daysBack = parseInt(args.days, 10);
+const machineMode = args.json || args['create-playlist'] || args['add-to-playlist'] !== undefined;
+
+if (machineMode) {
+  // Keep stdout for the JSON result; progress messages go to stderr
+  console.log = console.error;
+}
+
+const printJson = (value) => {
+  process.stdout.write(JSON.stringify(value, null, 2) + '\n');
+};
+
+/**
+ * Summary of a scan, printed in JSON mode and rendered by the HTML report
+ */
+const buildReport = (scan) => ({
+  generated_at: new Date().toISOString(),
+  days_back: daysBack,
+  include_singles: args['include-singles'],
+  user: scan.user,
+  artists_checked: {
+    total: scan.allArtists.length,
+    followed: scan.sources.followed.length,
+    liked_tracks: scan.sources.liked.length,
+    saved_albums: scan.sources.savedAlbums.length
+  },
+  failed_artists: scan.failedArtists,
+  releases: scan.releases
+});
+
+/**
+ * Agent-friendly mode: one JSON document on stdout, no prompts
+ */
+async function runMachineMode() {
+  if (!process.env.SPOTIFY_CLIENT_ID || !process.env.SPOTIFY_CLIENT_SECRET) {
+    throw new Error('Missing Spotify credentials: copy .env.example to .env and add your Spotify app credentials');
+  }
+
+  const auth = new SpotifyAuth();
+  const { spotifyApi } = await auth.getAuthorizedApi({ forceLogin: args.login });
+
+  const albumIds = (args.albums || '').split(',').map(id => id.trim()).filter(Boolean);
+  if (args['add-to-playlist'] !== undefined) {
+    printJson({ playlist: await addAlbumsToPlaylist(spotifyApi, albumIds, args['add-to-playlist']) });
+    return;
+  }
+  if (args['create-playlist']) {
+    printJson({ playlist: await createPlaylistFromAlbums(spotifyApi, albumIds, args.name) });
+    return;
+  }
+
+  const scan = await scanReleases(spotifyApi, { daysBack, includeSingles: args['include-singles'] });
+  const report = buildReport(scan);
+  if (args.html) {
+    report.html_report = writeHtmlReport(report);
+  }
+  printJson(report);
+}
+
+/**
+ * Scan once, then serve the cover-art page with playlist buttons until Ctrl-C
+ */
+async function runServeMode() {
+  console.log('🎵 Spotify Release Notifications');
+  const auth = new SpotifyAuth();
+  const session = await auth.getAuthorizedApi({ forceLogin: args.login });
+  const scan = await scanReleases(session.spotifyApi, { daysBack, includeSingles: args['include-singles'] });
+
+  let { refreshToken, expiresAt } = session;
+  const url = await startReportServer({
+    report: buildReport(scan),
+    spotifyApi: session.spotifyApi,
+    port: parseInt(args.port, 10),
+    refreshToken: async () => {
+      const refreshed = await auth.refreshTokenIfNeeded(refreshToken, expiresAt);
+      if (refreshed) expiresAt = refreshed.expiresAt;
+    }
+  });
+
+  console.log(`\n🖼️  ${scan.releases.length} new release(s) at ${url}`);
+  console.log('   Press Ctrl-C to stop.');
+  if (!args['no-open']) auth.openBrowser(url);
+}
 
 async function main() {
   console.log('🎵 Spotify Release Notifications');
@@ -30,24 +148,20 @@ async function main() {
   console.log('✅ Environment variables loaded');
 
   try {
-    // Initialize authentication
     const auth = new SpotifyAuth();
-    
-    // Authenticate with Spotify
-    const authResult = await auth.authenticate();
-    
+    const authResult = await auth.getAuthorizedApi({ forceLogin: args.login });
+
     console.log('✅ Authentication successful!');
     console.log(`Token expires in ${Math.round(authResult.expiresIn / 60)} minutes`);
-    
-    // Test the API connection
-    const me = await authResult.spotifyApi.getMe();
-    console.log(`👋 Hello, ${me.body.display_name || me.body.id}!`);
-    
-    // Fetch followed artists
-    console.log('\n--- Retrieving Followed Artists ---');
-    const followedArtists = new FollowedArtists(authResult.spotifyApi);
-    const followedArtistsList = await followedArtists.fetchAll();
-    
+
+    const scan = await scanReleases(authResult.spotifyApi, { daysBack, includeSingles: args['include-singles'] });
+    const { followedArtists, likedArtists, savedAlbumsArtists, artistManager, albumRetrieval } = scan.helpers;
+    const followedArtistsList = scan.sources.followed;
+    const likedArtistsList = scan.sources.liked;
+    const savedAlbumArtistsList = scan.sources.savedAlbums;
+    const allArtists = scan.allArtists;
+    const allAlbums = scan.allAlbums;
+
     // Display statistics
     const followedStats = followedArtists.getStatistics(followedArtistsList);
     console.log('\n📊 Followed Artists Statistics:');
@@ -74,11 +188,6 @@ async function main() {
       }
     }
 
-    // Fetch artists from liked tracks
-    console.log('\n--- Extracting Artists from Liked Tracks ---');
-    const likedArtists = new LikedArtists(authResult.spotifyApi);
-    const likedArtistsList = await likedArtists.extractAll();
-    
     // Display statistics
     const likedStats = likedArtists.getStatistics(likedArtistsList);
     console.log('\n📊 Liked Artists Statistics:');
@@ -102,11 +211,6 @@ async function main() {
       }
     }
 
-    // Fetch artists from saved albums
-    console.log('\n--- Extracting Artists from Saved Albums ---');
-    const savedAlbumsArtists = new SavedAlbumsArtists(authResult.spotifyApi);
-    const savedAlbumArtistsList = await savedAlbumsArtists.extractAll();
-    
     // Display statistics
     const savedAlbumsStats = savedAlbumsArtists.getStatistics(savedAlbumArtistsList);
     console.log('\n📊 Saved Album Artists Statistics:');
@@ -130,14 +234,6 @@ async function main() {
       }
     }
     
-    // Combine all artist sources
-    const artistManager = new ArtistManager();
-    const allArtists = artistManager.combineArtistSources(
-      followedArtistsList,
-      likedArtistsList,
-      savedAlbumArtistsList
-    );
-
     // Display combined statistics
     const combinedStats = artistManager.getStatistics(allArtists);
     console.log('\n📊 Combined Artists Statistics:');
@@ -192,10 +288,6 @@ async function main() {
     if (validation.duplicateNames > 0) {
       console.log(`   Duplicate names (different artists): ${validation.duplicateNames}`);
     }
-
-    // Retrieve albums for all artists
-    const albumRetrieval = new AlbumRetrieval(authResult.spotifyApi);
-    const allAlbums = await albumRetrieval.fetchAllArtistAlbums(allArtists);
 
     // Display album statistics
     const albumStats = albumRetrieval.getStatistics(allAlbums);
@@ -256,12 +348,15 @@ async function main() {
     // Interactive playlist creation
     console.log('\n--- Interactive Playlist Creation ---');
     try {
-      // Filter to recent albums and EPs only
-      const recentReleases = ReleaseFilter.filterReleases(allAlbums, { daysBack: 10 });
-      const albumsAndEPs = ReleaseFilter.filterAlbumsAndEPs(recentReleases);
-      
+      const albumsAndEPs = scan.recentAlbums;
+
+      if (args.html) {
+        const htmlPath = writeHtmlReport(buildReport(scan));
+        auth.openBrowser(`file://${htmlPath}`);
+      }
+
       if (albumsAndEPs.length === 0) {
-        console.log('📭 No recent albums or EPs found in the last 10 days.');
+        console.log(`📭 No recent albums or EPs found in the last ${daysBack} days.`);
         console.log('   Nothing available for playlist creation.');
       } else {
         console.log(`🔍 Found ${albumsAndEPs.length} recent albums/EPs for selection`);
@@ -336,7 +431,11 @@ process.on('SIGINT', () => {
   process.exit(0);
 });
 
-main().catch(error => {
-  console.error('❌ Application error:', error.message);
+(machineMode ? runMachineMode() : args.serve ? runServeMode() : main()).catch(error => {
+  if (machineMode) {
+    printJson({ error: error.message });
+  } else {
+    console.error('❌ Application error:', error.message);
+  }
   process.exit(1);
 });

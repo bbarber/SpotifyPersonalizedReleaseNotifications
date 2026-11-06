@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "new-releases",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["start", "--", "--serve", "--no-open"],
+      "port": 8890,
+      "url": "http://127.0.0.1:8890"
+    }
+  ]
+}

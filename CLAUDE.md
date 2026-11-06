@@ -19,7 +19,12 @@ npm install
 ### Running the Application
 
 ```bash
-npm start
+npm start                                  # interactive
+npm start -- --html                        # interactive, plus the cover-art page
+npm start -- --serve                       # cover-art page with add-to-playlist buttons
+npm start --silent -- --json --html        # agent mode: JSON on stdout
+npm start --silent -- --create-playlist --albums id1,id2 --name "Name"
+npm start --silent -- --add-to-playlist "Queue" --albums id1,id2
 ```
 
 ## Environment Setup
@@ -34,10 +39,14 @@ npm start
 
 ```
 src/
-├── index.js           # Main entry point
-├── auth/              # Authentication module
-├── spotify/           # Spotify API interactions
+├── index.js           # Main entry point: interactive CLI, --json and --create-playlist modes
+├── auth/              # OAuth login and the saved session (.cache/spotify-token.json)
+├── core/              # Release scan and playlist building shared by every mode
+├── render/            # Cover-art HTML page
+├── server/            # Local server for the page's playlist buttons (--serve)
+├── spotify/           # Spotify API interactions (resilient-api.js retries every call)
 └── utils/             # Utility functions
+.claude/skills/new-releases/  # Skill for running the tool from Claude Code
 ```
 
 ## Key Requirements
@@ -47,7 +56,7 @@ src/
 - Track both followed artists and artists from liked tracks
 - Show only albums and EPs (no singles)
 - Console output with: Artist, Album Name, Track Count, Spotify Link
-- No data persistence required
+- No data persistence beyond the saved Spotify session and generated files in `.cache/` (git-ignored)
 
 ## Spotify API Requirements
 

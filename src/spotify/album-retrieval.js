@@ -8,8 +8,8 @@ const cliProgress = require('cli-progress');
 class AlbumRetrieval {
   constructor(spotifyApi, options = {}) {
     this.spotifyApi = spotifyApi;
-    this.rateLimitDelay = 100; // Base delay between requests (ms)
-    this.batchSize = 10; // Number of artists to process concurrently
+    this.concurrency = options.concurrency || 4; // Artists fetched at the same time
+    this.failedArtists = [];
     this.useSearchOptimization = options.useSearchOptimization === true; // Disable by default due to API issues
     this.progressBar = null; // Progress bar instance
   }
@@ -117,83 +117,65 @@ class AlbumRetrieval {
   }
 
   /**
-   * Fetch albums for a single artist with early termination (fallback method)
+   * Map a Spotify album object to the shape used across the app
+   * @param {Object} album - Spotify simplified album object
+   * @param {Object} artist - Artist the album was fetched for
+   * @returns {Object} Album record
+   */
+  toAlbumRecord(album, artist) {
+    return {
+      id: album.id,
+      name: album.name,
+      album_type: album.album_type,
+      album_group: album.album_group,
+      total_tracks: album.total_tracks,
+      release_date: album.release_date,
+      release_date_precision: album.release_date_precision,
+      spotify_url: album.external_urls.spotify,
+      uri: album.uri,
+      artist_id: artist.id,
+      artist_name: artist.name,
+      artists: album.artists.map(a => ({
+        id: a.id,
+        name: a.name
+      })),
+      images: album.images
+    };
+  }
+
+  /**
+   * Fetch the newest albums and singles/EPs for a single artist.
+   * Spotify lists an artist's albums group first, then singles, each newest
+   * first. One page of 50 usually covers both groups; when the albums fill
+   * the whole page, the newest singles are fetched separately.
    * @param {Object} artist - Artist object with id and name
    * @returns {Promise<Array>} Array of albums for the artist
    */
   async fetchArtistAlbumsWithEarlyTermination(artist) {
     try {
-      let allAlbums = [];
-      let offset = 0;
-      let totalAvailable = null;
-      const limit = 20; // Reduced from 50 since we expect early termination
+      const response = await this.spotifyApi.getArtistAlbums(artist.id, {
+        include_groups: 'album,single',
+        market: 'from_token',
+        limit: 50
+      });
+      let items = response.body.items;
 
-      while (totalAvailable === null || offset < totalAvailable) {
-        const response = await this.spotifyApi.getArtistAlbums(artist.id, {
-          include_groups: 'album,single', // Include albums and singles (will filter EPs from singles later)
+      const coversSingles = items.some(album => album.album_group === 'single');
+      if (!coversSingles && response.body.total > items.length) {
+        const singles = await this.spotifyApi.getArtistAlbums(artist.id, {
+          include_groups: 'single',
           market: 'from_token',
-          limit: limit,
-          offset: offset
+          limit: 20
         });
-
-        // Store total on first response
-        if (totalAvailable === null) {
-          totalAvailable = response.body.total;
-        }
-
-        const albums = response.body.items.map(album => ({
-          id: album.id,
-          name: album.name,
-          album_type: album.album_type,
-          total_tracks: album.total_tracks,
-          release_date: album.release_date,
-          release_date_precision: album.release_date_precision,
-          spotify_url: album.external_urls.spotify,
-          artist_id: artist.id,
-          artist_name: artist.name,
-          artists: album.artists.map(a => ({
-            id: a.id,
-            name: a.name
-          })),
-          images: album.images
-        }));
-
-        // Early termination: if we hit albums older than 10 days, stop fetching
-        let foundOldAlbum = false;
-        for (const album of albums) {
-          if (this.isOlderThanDays(album.release_date, 10)) {
-            foundOldAlbum = true;
-            break;
-          }
-        }
-
-        allAlbums.push(...albums);
-        
-        // Stop if we found an old album (since they're sorted by date)
-        if (foundOldAlbum) {
-          break;
-        }
-        
-        offset += albums.length;
-        
-        // Break if we got fewer results than requested (last page)
-        if (albums.length < limit) {
-          break;
-        }
+        items = items.concat(singles.body.items);
       }
 
-      return allAlbums;
+      return items.map(album => this.toAlbumRecord(album, artist));
 
     } catch (error) {
-      if (error.statusCode === 429) {
-        // Rate limited
-        const retryAfter = error.headers['retry-after'] || 1;
-        throw new Error(`Rate limited. Retry after ${retryAfter} seconds`);
-      } else if (error.statusCode === 404) {
+      if (error.statusCode === 404) {
         // Artist not found - return empty result silently
         return [];
-      } else if (error.statusCode >= 500) {
-        throw new Error(`Spotify API error for ${artist.name}: ${error.message}`);
       }
       throw error;
     }
@@ -214,67 +196,23 @@ class AlbumRetrieval {
   }
 
   /**
-   * Process a batch of artists with rate limiting
-   * @param {Array} artistBatch - Array of artists to process
-   * @param {number} batchNumber - Batch number for logging
-   * @returns {Promise<Array>} Array of albums from all artists in batch
-   */
-  async processBatch(artistBatch, batchNumber) {
-    const batchResults = [];
-    
-    for (let i = 0; i < artistBatch.length; i++) {
-      const artist = artistBatch[i];
-      
-      try {
-        // Add delay between requests to respect rate limits
-        if (i > 0) {
-          await this.delay(this.rateLimitDelay);
-        }
-        
-        const albums = await this.fetchArtistAlbums(artist);
-        
-        if (albums.length > 0) {
-          batchResults.push(...albums);
-        }
-        
-      } catch (error) {
-        if (error.message.includes('Rate limited')) {
-          // Extract wait time or use default
-          const waitTime = parseInt(error.message.match(/\d+/)?.[0] || '60');
-          await this.delay(waitTime * 1000);
-          
-          // Retry this artist
-          try {
-            const albums = await this.fetchArtistAlbums(artist);
-            if (albums.length > 0) {
-              batchResults.push(...albums);
-            }
-          } catch (retryError) {
-            // Silent retry failure - progress bar will show overall progress
-          }
-        }
-      }
-    }
-    
-    return batchResults;
-  }
-
-  /**
-   * Fetch albums for all artists with batching and rate limiting
+   * Fetch albums for all artists. A few artists are fetched at once; the API
+   * wrapper retries failures and pauses every request when rate limited.
+   * Artists that still fail are listed in this.failedArtists.
    * @param {Array} artists - Array of artist objects
    * @returns {Promise<Array>} Array of all albums from all artists
    */
   async fetchAllArtistAlbums(artists) {
     console.log('\n--- Retrieving Albums for All Artists ---');
     console.log(`📥 Fetching albums for ${artists.length} artists...`);
-    console.log(`   Using batch size: ${this.batchSize}, delay: ${this.rateLimitDelay}ms\n`);
 
     const allAlbums = [];
-    const totalBatches = Math.ceil(artists.length / this.batchSize);
-    
-    // Initialize progress bar
+    this.failedArtists = [];
+    let processed = 0;
+    let next = 0;
+
     this.progressBar = new cliProgress.SingleBar({
-      format: '🎵 Progress |{bar}| {percentage}% | {value}/{total} artists | ETA: {eta}s | {status}',
+      format: '🎵 Progress |{bar}| {percentage}% | {value}/{total} artists | {status}',
       barCompleteChar: '\u2588',
       barIncompleteChar: '\u2591',
       hideCursor: true,
@@ -282,56 +220,29 @@ class AlbumRetrieval {
       stopOnComplete: true,
       clearOnComplete: false
     });
-
     this.progressBar.start(artists.length, 0, { status: 'Starting...' });
-    
-    try {
-      let processedArtists = 0;
-      
-      for (let i = 0; i < artists.length; i += this.batchSize) {
-        const batchNumber = Math.floor(i / this.batchSize) + 1;
-        const artistBatch = artists.slice(i, i + this.batchSize);
-        
-        this.progressBar.update(processedArtists, { 
-          status: `Batch ${batchNumber}/${totalBatches}` 
-        });
-        
-        const batchAlbums = await this.processBatch(artistBatch, batchNumber);
-        allAlbums.push(...batchAlbums);
-        
-        processedArtists += artistBatch.length;
-        this.progressBar.update(processedArtists, { 
-          status: `${allAlbums.length} albums found` 
-        });
-        
-        // Larger delay between batches to be extra respectful
-        if (batchNumber < totalBatches) {
-          await this.delay(this.rateLimitDelay * 2);
+
+    const worker = async () => {
+      while (next < artists.length) {
+        const artist = artists[next++];
+        try {
+          allAlbums.push(...await this.fetchArtistAlbums(artist));
+        } catch (error) {
+          this.failedArtists.push({ id: artist.id, name: artist.name, error: error.message });
         }
+        processed++;
+        this.progressBar.update(processed, { status: `${allAlbums.length} albums found` });
       }
+    };
 
-      this.progressBar.update(artists.length, { 
-        status: `Complete! ${allAlbums.length} total albums` 
-      });
-      this.progressBar.stop();
-      
-      console.log(`\n✅ Retrieved ${allAlbums.length} total albums from ${artists.length} artists`);
-      return allAlbums;
+    await Promise.all(Array.from({ length: this.concurrency }, worker));
+    this.progressBar.stop();
 
-    } catch (error) {
-      if (this.progressBar) {
-        this.progressBar.stop();
-      }
-      console.error('\n❌ Error during album retrieval:', error.message);
-      
-      // Return partial results if we got some data
-      if (allAlbums.length > 0) {
-        console.log(`⚠️  Returning ${allAlbums.length} albums retrieved before error`);
-        return allAlbums;
-      }
-      
-      throw error;
+    console.log(`\n✅ Retrieved ${allAlbums.length} total albums from ${artists.length} artists`);
+    if (this.failedArtists.length > 0) {
+      console.log(`⚠️  Could not fetch albums for ${this.failedArtists.length} artist(s): ${this.failedArtists.map(a => a.name).join(', ')}`);
     }
+    return allAlbums;
   }
 
   /**

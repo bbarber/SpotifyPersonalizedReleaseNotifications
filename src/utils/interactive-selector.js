@@ -41,7 +41,7 @@ class InteractiveSelector {
       return;
     }
 
-    console.log('\n📋 Recent Albums & EPs (last 10 days):');
+    console.log('\n📋 Recent Albums & EPs:');
     console.log('═══════════════════════════════════════════════════════════════════');
     
     releases.forEach((release, index) => {
